@@ -1,193 +1,50 @@
-//! Simple HTTP client example.
+use anyhow::anyhow;
+use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
+use esp_idf_hal::peripherals::Peripherals;
+use esp_idf_hal::prelude::*;
+use std::{thread, time::Duration}; // for .kHz()
 
-use core::convert::TryInto;
-
-use embedded_svc::{
-    http::{client::Client as HttpClient, Method},
-    io::Write,
-    utils::io,
-    wifi::{AuthMethod, ClientConfiguration, Configuration},
+use embedded_graphics::{
+    mono_font::{ascii::FONT_6X10, MonoTextStyle},
+    pixelcolor::BinaryColor,
+    prelude::*,
+    text::Text,
 };
 
-use esp_idf_svc::hal::peripherals::Peripherals;
-use esp_idf_svc::http::client::EspHttpConnection;
-use esp_idf_svc::log::EspLogger;
-use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
-use esp_idf_svc::{eventloop::EspSystemEventLoop, nvs::EspDefaultNvsPartition};
-
-use log::{error, info};
-
-const SSID: &str = include_str!("../.secrets/wifi-ssid");
-const PASSWORD: &str = include_str!("../.secrets/wifi-password");
+use ssd1306::{prelude::*, I2CDisplayInterface, Ssd1306};
 
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
-    EspLogger::initialize_default();
+    let peripherals = Peripherals::take().unwrap();
+    let i2c = peripherals.i2c0;
+    let sda = peripherals.pins.gpio8;
+    let scl = peripherals.pins.gpio9;
 
-    // Setup Wifi
+    let config = I2cConfig::new().baudrate(400u32.kHz().into());
+    let i2c_driver =
+        I2cDriver::new(i2c, sda, scl, &config).map_err(|e| anyhow!("I2C init error: {:?}", e))?;
 
-    let peripherals = Peripherals::take()?;
-    let sys_loop = EspSystemEventLoop::take()?;
-    let nvs = EspDefaultNvsPartition::take()?;
+    let interface = I2CDisplayInterface::new(i2c_driver);
+    let mut display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
+        .into_buffered_graphics_mode();
 
-    let mut wifi = BlockingWifi::wrap(
-        EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?,
-        sys_loop,
-    )?;
+    display
+        .init()
+        .map_err(|e| anyhow!("Display init error: {:?}", e))?;
+    display
+        .flush()
+        .map_err(|e| anyhow!("Flush error: {:?}", e))?;
 
-    connect_wifi(&mut wifi)?;
+    let style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
+    Text::new("H4x0ring reality...", Point::new(10, 32), style)
+        .draw(&mut display)
+        .map_err(|e| anyhow!("Draw error: {:?}", e))?;
 
-    // Create HTTP client
-    //
-    // Note: To send a request to an HTTPS server, you can do:
-    //
-    // ```
-    // use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
-    //
-    // let config = &HttpConfiguration {
-    //     crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
-    //     ..Default::default()
-    // };
-    //
-    // let mut client = HttpClient::wrap(EspHttpConnection::new(&config)?);
-    // ```
-    let mut client = HttpClient::wrap(EspHttpConnection::new(&Default::default())?);
+    display
+        .flush()
+        .map_err(|e| anyhow!("Final flush error: {:?}", e))?;
 
-    // GET
-    get_request(&mut client)?;
-
-    // POST
-    post_request(&mut client)?;
-
-    // POST chunked
-    post_chunked_request(&mut client)?;
-
-    Ok(())
-}
-
-/// Send an HTTP GET request.
-fn get_request(client: &mut HttpClient<EspHttpConnection>) -> anyhow::Result<()> {
-    // Prepare headers and URL
-    let headers = [("accept", "text/plain")];
-    let url = "http://wolfstation.nido.blafa.cloud:8000/";
-
-    // Send request
-    //
-    // Note: If you don't want to pass in any headers, you can also use `client.get(url, headers)`.
-    let request = client.request(Method::Get, url, &headers)?;
-    info!("-> GET {url}");
-    let mut response = request.submit()?;
-
-    // Process response
-    let status = response.status();
-    info!("<- {status}");
-    let mut buf = [0u8; 1024];
-    let bytes_read = io::try_read_full(&mut response, &mut buf).map_err(|e| e.0)?;
-    info!("Read {bytes_read} bytes");
-    match std::str::from_utf8(&buf[0..bytes_read]) {
-        Ok(body_string) => info!(
-            "Response body (truncated to {} bytes): {:?}",
-            buf.len(),
-            body_string
-        ),
-        Err(e) => error!("Error decoding response body: {e}"),
-    };
-
-    Ok(())
-}
-
-/// Send an HTTP POST request.
-fn post_request(client: &mut HttpClient<EspHttpConnection>) -> anyhow::Result<()> {
-    // Prepare payload
-    let payload = b"Hello world!";
-
-    // Prepare headers and URL
-    let content_length_header = format!("{}", payload.len());
-    let headers = [
-        ("content-type", "text/plain"),
-        ("content-length", &*content_length_header),
-    ];
-    let url = "http://httpbin.org/post";
-
-    // Send request
-    let mut request = client.post(url, &headers)?;
-    request.write_all(payload)?;
-    request.flush()?;
-    info!("-> POST {url}");
-    let mut response = request.submit()?;
-
-    // Process response
-    let status = response.status();
-    info!("<- {status}");
-    let mut buf = [0u8; 1024];
-    let bytes_read = io::try_read_full(&mut response, &mut buf).map_err(|e| e.0)?;
-    info!("Read {bytes_read} bytes");
-    match std::str::from_utf8(&buf[0..bytes_read]) {
-        Ok(body_string) => info!(
-            "Response body (truncated to {} bytes): {body_string:?}",
-            buf.len()
-        ),
-        Err(e) => error!("Error decoding response body: {e}"),
-    };
-
-    Ok(())
-}
-
-/// Send an HTTP POST request using chunked transfer encoding.
-fn post_chunked_request(client: &mut HttpClient<EspHttpConnection>) -> anyhow::Result<()> {
-    // Prepare payload
-    let payload1 = b"Hello world!";
-    let payload2 = b"From Rust!";
-
-    // Prepare headers and URL
-    let headers = [("content-type", "text/plain")];
-    let url = "http://httpbin.org/post";
-
-    // Send request
-    let mut request = client.post(url, &headers)?;
-    request.write_all(payload1)?;
-    request.write_all(payload2)?;
-    request.flush()?;
-    info!("-> CHUNKED POST {url}");
-    let mut response = request.submit()?;
-
-    // Process response
-    let status = response.status();
-    info!("<- {status}");
-    let mut buf = [0u8; 1024];
-    let bytes_read = io::try_read_full(&mut response, &mut buf).map_err(|e| e.0)?;
-    info!("Read {bytes_read} bytes");
-    match std::str::from_utf8(&buf[0..bytes_read]) {
-        Ok(body_string) => info!(
-            "Response body (truncated to {} bytes): {body_string:?}",
-            buf.len()
-        ),
-        Err(e) => error!("Error decoding response body: {e}"),
-    };
-
-    Ok(())
-}
-
-fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> anyhow::Result<()> {
-    let wifi_configuration: Configuration = Configuration::Client(ClientConfiguration {
-        ssid: SSID.trim().try_into().unwrap(),
-        bssid: None,
-        auth_method: AuthMethod::WPA2Personal,
-        password: PASSWORD.trim().try_into().unwrap(),
-        channel: None,
-        ..Default::default()
-    });
-
-    wifi.set_configuration(&wifi_configuration)?;
-
-    wifi.start()?;
-    info!("Wifi started");
-
-    wifi.connect()?;
-    info!("Wifi connected");
-
-    wifi.wait_netif_up()?;
-    info!("Wifi netif up");
-
-    Ok(())
+    loop {
+        thread::sleep(Duration::from_millis(1000));
+    }
 }
