@@ -9,6 +9,8 @@ thiserror-no-std = "2.0.2"
 anyhow = "1"
 log = "0.4"
 embedded-svc = "0.28.1"
+embedded-tls = "0.17.0"
+reqwless = "0.13.0"
 
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-hal = "0.45"

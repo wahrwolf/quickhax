@@ -1,28 +1,21 @@
-//! Example of using a blocking Wifi with a DHCP configuration that has a user-supplied host name
-//!
-//! Add your own SSID and password for the access point
-//!
-//! Once the wifi is connected, the hostname will be set to "foo"
-//! Try pinging it from your PC with `ping foo`
-
-#![allow(unknown_lints)]
-#![allow(unexpected_cfgs)]
+//! Simple HTTP client example.
 
 use core::convert::TryInto;
 
-use embedded_svc::wifi::{AuthMethod, ClientConfiguration, Configuration as WifiConfiguration};
-
-use esp_idf_svc::hal::prelude::Peripherals;
-use esp_idf_svc::ipv4::{
-    ClientConfiguration as IpClientConfiguration, Configuration as IpConfiguration,
-    DHCPClientSettings,
+use embedded_svc::{
+    http::{client::Client as HttpClient, Method},
+    io::Write,
+    utils::io,
+    wifi::{AuthMethod, ClientConfiguration, Configuration},
 };
+
+use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::http::client::EspHttpConnection;
 use esp_idf_svc::log::EspLogger;
-use esp_idf_svc::netif::{EspNetif, NetifConfiguration, NetifStack};
-use esp_idf_svc::wifi::{BlockingWifi, EspWifi, WifiDriver};
+use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 use esp_idf_svc::{eventloop::EspSystemEventLoop, nvs::EspDefaultNvsPartition};
 
-use log::info;
+use log::{error, info};
 
 const SSID: &str = include_str!("../.secrets/wifi-ssid");
 const PASSWORD: &str = include_str!("../.secrets/wifi-password");
@@ -31,43 +24,152 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     EspLogger::initialize_default();
 
+    // Setup Wifi
+
     let peripherals = Peripherals::take()?;
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
 
-    let wifi = WifiDriver::new(peripherals.modem, sys_loop.clone(), Some(nvs))?;
-    let wifi = configure_wifi(wifi)?;
-
-    let mut wifi = BlockingWifi::wrap(wifi, sys_loop)?;
-    connect_wifi(&mut wifi)?;
-
-    let ip_info = wifi.wifi().sta_netif().get_ip_info()?;
-
-    info!("Wifi Interface info: {ip_info:?}");
-
-    loop {
-        std::thread::sleep(core::time::Duration::from_secs(5));
-    }
-}
-
-fn configure_wifi(wifi: WifiDriver) -> anyhow::Result<EspWifi> {
-    let mut wifi = EspWifi::wrap_all(
-        wifi,
-        // Note that setting a custom hostname can be used with any network adapter, not just Wifi
-        // I.e. that would work with Eth as well, because DHCP is an L3 protocol
-        EspNetif::new_with_conf(&NetifConfiguration {
-            ip_configuration: Some(IpConfiguration::Client(IpClientConfiguration::DHCP(
-                DHCPClientSettings {
-                    hostname: Some("foo".try_into().unwrap()),
-                },
-            ))),
-            ..NetifConfiguration::wifi_default_client()
-        })?,
-        #[cfg(esp_idf_esp_wifi_softap_support)]
-        EspNetif::new(NetifStack::Ap)?,
+    let mut wifi = BlockingWifi::wrap(
+        EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?,
+        sys_loop,
     )?;
 
-    let wifi_configuration = WifiConfiguration::Client(ClientConfiguration {
+    connect_wifi(&mut wifi)?;
+
+    // Create HTTP client
+    //
+    // Note: To send a request to an HTTPS server, you can do:
+    //
+    // ```
+    // use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
+    //
+    // let config = &HttpConfiguration {
+    //     crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
+    //     ..Default::default()
+    // };
+    //
+    // let mut client = HttpClient::wrap(EspHttpConnection::new(&config)?);
+    // ```
+    let mut client = HttpClient::wrap(EspHttpConnection::new(&Default::default())?);
+
+    // GET
+    get_request(&mut client)?;
+
+    // POST
+    post_request(&mut client)?;
+
+    // POST chunked
+    post_chunked_request(&mut client)?;
+
+    Ok(())
+}
+
+/// Send an HTTP GET request.
+fn get_request(client: &mut HttpClient<EspHttpConnection>) -> anyhow::Result<()> {
+    // Prepare headers and URL
+    let headers = [("accept", "text/plain")];
+    let url = "http://wolfstation.nido.blafa.cloud:8000/";
+
+    // Send request
+    //
+    // Note: If you don't want to pass in any headers, you can also use `client.get(url, headers)`.
+    let request = client.request(Method::Get, url, &headers)?;
+    info!("-> GET {url}");
+    let mut response = request.submit()?;
+
+    // Process response
+    let status = response.status();
+    info!("<- {status}");
+    let mut buf = [0u8; 1024];
+    let bytes_read = io::try_read_full(&mut response, &mut buf).map_err(|e| e.0)?;
+    info!("Read {bytes_read} bytes");
+    match std::str::from_utf8(&buf[0..bytes_read]) {
+        Ok(body_string) => info!(
+            "Response body (truncated to {} bytes): {:?}",
+            buf.len(),
+            body_string
+        ),
+        Err(e) => error!("Error decoding response body: {e}"),
+    };
+
+    Ok(())
+}
+
+/// Send an HTTP POST request.
+fn post_request(client: &mut HttpClient<EspHttpConnection>) -> anyhow::Result<()> {
+    // Prepare payload
+    let payload = b"Hello world!";
+
+    // Prepare headers and URL
+    let content_length_header = format!("{}", payload.len());
+    let headers = [
+        ("content-type", "text/plain"),
+        ("content-length", &*content_length_header),
+    ];
+    let url = "http://httpbin.org/post";
+
+    // Send request
+    let mut request = client.post(url, &headers)?;
+    request.write_all(payload)?;
+    request.flush()?;
+    info!("-> POST {url}");
+    let mut response = request.submit()?;
+
+    // Process response
+    let status = response.status();
+    info!("<- {status}");
+    let mut buf = [0u8; 1024];
+    let bytes_read = io::try_read_full(&mut response, &mut buf).map_err(|e| e.0)?;
+    info!("Read {bytes_read} bytes");
+    match std::str::from_utf8(&buf[0..bytes_read]) {
+        Ok(body_string) => info!(
+            "Response body (truncated to {} bytes): {body_string:?}",
+            buf.len()
+        ),
+        Err(e) => error!("Error decoding response body: {e}"),
+    };
+
+    Ok(())
+}
+
+/// Send an HTTP POST request using chunked transfer encoding.
+fn post_chunked_request(client: &mut HttpClient<EspHttpConnection>) -> anyhow::Result<()> {
+    // Prepare payload
+    let payload1 = b"Hello world!";
+    let payload2 = b"From Rust!";
+
+    // Prepare headers and URL
+    let headers = [("content-type", "text/plain")];
+    let url = "http://httpbin.org/post";
+
+    // Send request
+    let mut request = client.post(url, &headers)?;
+    request.write_all(payload1)?;
+    request.write_all(payload2)?;
+    request.flush()?;
+    info!("-> CHUNKED POST {url}");
+    let mut response = request.submit()?;
+
+    // Process response
+    let status = response.status();
+    info!("<- {status}");
+    let mut buf = [0u8; 1024];
+    let bytes_read = io::try_read_full(&mut response, &mut buf).map_err(|e| e.0)?;
+    info!("Read {bytes_read} bytes");
+    match std::str::from_utf8(&buf[0..bytes_read]) {
+        Ok(body_string) => info!(
+            "Response body (truncated to {} bytes): {body_string:?}",
+            buf.len()
+        ),
+        Err(e) => error!("Error decoding response body: {e}"),
+    };
+
+    Ok(())
+}
+
+fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> anyhow::Result<()> {
+    let wifi_configuration: Configuration = Configuration::Client(ClientConfiguration {
         ssid: SSID.trim().try_into().unwrap(),
         bssid: None,
         auth_method: AuthMethod::WPA2Personal,
@@ -75,12 +177,9 @@ fn configure_wifi(wifi: WifiDriver) -> anyhow::Result<EspWifi> {
         channel: None,
         ..Default::default()
     });
+
     wifi.set_configuration(&wifi_configuration)?;
 
-    Ok(wifi)
-}
-
-fn connect_wifi(wifi: &mut BlockingWifi<EspWifi<'static>>) -> anyhow::Result<()> {
     wifi.start()?;
     info!("Wifi started");
 
